@@ -147,7 +147,7 @@ export default function SolPulseTerminal() {
           ? "https://api.devnet.solana.com"
           : "https://api.mainnet-beta.solana.com";
 
-      const res = await sendSolanaDeposit("SOL", null, capitalSOL, DEMO_VAULT_PUBKEY, rpcUrl);
+      const res = await sendSolanaDeposit("SOL", null, capitalSOL, DEMO_VAULT_PUBKEY, rpcUrl, walletName);
       setTxStatus({
         type: "success",
         msg: `Atomic Delta-Neutral Hedge Executed (${capitalSOL} SOL)`,
