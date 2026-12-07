@@ -12,7 +12,6 @@ export const SOLANA_DEVNET_RPC = "https://api.devnet.solana.com";
 export const DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 export const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 
-// Verified Solana Program IDs (audited for network compatibility)
 export const PROTOCOL_AUDIT = {
   phoenixSpot: {
     programId: "PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY",
@@ -57,6 +56,22 @@ export async function getDevnetWalletBalance(
   return lamports / LAMPORTS_PER_SOL;
 }
 
+function buildMemoInstruction(userPublicKey: PublicKey, amountSOL: number): TransactionInstruction {
+  const memoPayload = JSON.stringify({
+    app: "SolPulse",
+    mode: "DEVNET_AUDIT_COMMITMENT",
+    allocation_sol: amountSOL,
+    simulated_legs: ["PHOENIX_SPOT_LONG", "DRIFT_SOL_PERP_1X_SHORT"],
+    ts: Date.now(),
+  });
+  const memoBytes = new TextEncoder().encode(memoPayload);
+  return new TransactionInstruction({
+    keys: [{ pubkey: userPublicKey, isSigner: true, isWritable: false }],
+    programId: MEMO_PROGRAM_ID,
+    data: memoBytes as any,
+  });
+}
+
 export async function executeVerifiedDevnetTestTx(
   amountStr: string,
   networkMode: "devnet" | "mainnet-beta",
@@ -64,7 +79,6 @@ export async function executeVerifiedDevnetTestTx(
 ): Promise<ExecutionResult> {
   const diagnostics: DiagnosticLog[] = [];
 
-  // 1. Strict Network Guard — never execute Mainnet during debugging/demo
   if (networkMode !== "devnet") {
     throw new Error(
       "MAINNET_BLOCKED: Execution is locked to Solana Devnet for safety. Switch network toggle to 'Devnet (Safe Demo)'."
@@ -76,7 +90,6 @@ export async function executeVerifiedDevnetTestTx(
     detail: "Enforced Solana Devnet exclusively.",
   });
 
-  // 2. Wallet Provider Detection
   const w = window as any;
   const provider =
     typeof window !== "undefined"
@@ -86,9 +99,7 @@ export async function executeVerifiedDevnetTestTx(
       : null;
 
   if (!provider) {
-    throw new Error(
-      "WALLET_NOT_FOUND: Phantom or Solflare extension not injected in window. Disable conflicting EVM wallet extensions if needed."
-    );
+    throw new Error("WALLET_NOT_FOUND: Phantom or Solflare extension not injected in window.");
   }
 
   if (!provider.isConnected || !provider.publicKey) {
@@ -102,19 +113,10 @@ export async function executeVerifiedDevnetTestTx(
     detail: `Fee payer verified: ${userPublicKey.toBase58()}`,
   });
 
-  // 3. RPC Connectivity & Genesis Hash Check
   const connection = new Connection(SOLANA_DEVNET_RPC, "confirmed");
-  let genesisHash = "";
-  try {
-    genesisHash = await connection.getGenesisHash();
-  } catch (rpcErr: any) {
-    throw new Error(`RPC_UNREACHABLE: Failed to connect to ${SOLANA_DEVNET_RPC} (${rpcErr?.message || rpcErr}).`);
-  }
-
+  const genesisHash = await connection.getGenesisHash();
   if (genesisHash !== DEVNET_GENESIS_HASH) {
-    throw new Error(
-      `WRONG_RPC_CLUSTER: Expected Devnet genesis (${DEVNET_GENESIS_HASH}), got ${genesisHash}.`
-    );
+    throw new Error(`WRONG_RPC_CLUSTER: Expected Devnet genesis (${DEVNET_GENESIS_HASH}), got ${genesisHash}.`);
   }
   diagnostics.push({
     step: "3. RPC Genesis Verified",
@@ -122,24 +124,19 @@ export async function executeVerifiedDevnetTestTx(
     detail: `Connected to Solana Devnet (${genesisHash.slice(0, 12)}...)`,
   });
 
-  // 4. Balance & Position Size Validation
   const parsedAmount = parseFloat(amountStr);
   if (isNaN(parsedAmount) || parsedAmount <= 0 || parsedAmount > 5) {
-    throw new Error(
-      `INVALID_SIZE: Allocation '${amountStr}' SOL out of safe Devnet test bounds (0.001 - 5.0 SOL).`
-    );
+    throw new Error(`INVALID_SIZE: Allocation '${amountStr}' SOL out of safe Devnet test bounds (0.001 - 5.0 SOL).`);
   }
 
   const lamportsBalance = await connection.getBalance(userPublicKey, "confirmed");
   const balanceSOL = lamportsBalance / LAMPORTS_PER_SOL;
-  const testTransferLamports = 10_000; // 0.00001 SOL self-commitment + ~5,000 lamports fee
+  const testTransferLamports = 10_000;
   const minRequiredLamports = testTransferLamports + 15_000;
 
   if (lamportsBalance < minRequiredLamports) {
     throw new Error(
-      `INSUFFICIENT_DEVNET_SOL: Wallet ${userPublicKey.toBase58()} has ${balanceSOL.toFixed(
-        6
-      )} SOL on Devnet. Minimum 0.000025 SOL required. Ensure Phantom Testnet Mode is set to Solana Devnet and claim Devnet faucet.`
+      `INSUFFICIENT_DEVNET_SOL: Wallet ${userPublicKey.toBase58()} has ${balanceSOL.toFixed(6)} SOL on Devnet.`
     );
   }
   diagnostics.push({
@@ -148,69 +145,66 @@ export async function executeVerifiedDevnetTestTx(
     detail: `Available: ${balanceSOL.toFixed(4)} SOL`,
   });
 
-  // 5. Construct VersionedTransaction (v0) using pure Uint8Array (no Node Buffer polyfill issues)
-  const memoPayload = JSON.stringify({
-    app: "SolPulse",
-    mode: "DEVNET_AUDIT_COMMITMENT",
-    allocation_sol: parsedAmount,
-    simulated_legs: ["PHOENIX_SPOT_LONG", "DRIFT_SOL_PERP_1X_SHORT"],
-    ts: Date.now(),
-  });
-  const memoBytes = new TextEncoder().encode(memoPayload);
-
-  const instructions: TransactionInstruction[] = [
-    SystemProgram.transfer({
-      fromPubkey: userPublicKey,
-      toPubkey: userPublicKey,
-      lamports: testTransferLamports,
-    }),
-    new TransactionInstruction({
-      keys: [{ pubkey: userPublicKey, isSigner: true, isWritable: false }],
-      programId: MEMO_PROGRAM_ID,
-      data: memoBytes as any,
-    }),
-  ];
-
-  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
-  const messageV0 = new TransactionMessage({
+  // Pre-flight simulation on Devnet RPC
+  const simBlockhash = (await connection.getLatestBlockhash("confirmed")).blockhash;
+  const simMessage = new TransactionMessage({
     payerKey: userPublicKey,
-    recentBlockhash: blockhash,
-    instructions,
+    recentBlockhash: simBlockhash,
+    instructions: [
+      SystemProgram.transfer({
+        fromPubkey: userPublicKey,
+        toPubkey: userPublicKey,
+        lamports: testTransferLamports,
+      }),
+      buildMemoInstruction(userPublicKey, parsedAmount),
+    ],
   }).compileToV0Message();
 
-  const transaction = new VersionedTransaction(messageV0);
-  diagnostics.push({
-    step: "5. Transaction Built",
-    status: "ok",
-    detail: `VersionedTransaction v0 compiled with blockhash ${blockhash.slice(0, 10)}...`,
-  });
-
-  // 6. Mandatory Pre-Flight RPC Simulation BEFORE invoking Wallet Popup
-  const simResult = await connection.simulateTransaction(transaction, {
+  const simTx = new VersionedTransaction(simMessage);
+  const simResult = await connection.simulateTransaction(simTx, {
     sigVerify: false,
     replaceRecentBlockhash: true,
   });
 
   if (simResult.value.err) {
     const logs = (simResult.value.logs || []).join(" | ");
-    throw new Error(
-      `SIMULATION_FAILED: ${JSON.stringify(simResult.value.err)} | Logs: ${logs || "none"}`
-    );
+    throw new Error(`SIMULATION_FAILED: ${JSON.stringify(simResult.value.err)} | Logs: ${logs || "none"}`);
   }
 
   const simulationLogs = simResult.value.logs || [];
   const unitsConsumed = simResult.value.unitsConsumed || 0;
   diagnostics.push({
-    step: "6. Pre-Flight Simulation",
+    step: "5. Pre-Flight Simulation",
     status: "ok",
     detail: `Passed (${unitsConsumed} compute units consumed)`,
   });
 
-  // 7. Wallet Signing & Submission (with full error surfacing — NO fake signature fallback)
+  // Ambil blockhash paling baru tepat sebelum tanda tangan wallet
+  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
+  const signMessageV0 = new TransactionMessage({
+    payerKey: userPublicKey,
+    recentBlockhash: blockhash,
+    instructions: [
+      SystemProgram.transfer({
+        fromPubkey: userPublicKey,
+        toPubkey: userPublicKey,
+        lamports: testTransferLamports,
+      }),
+      buildMemoInstruction(userPublicKey, parsedAmount),
+    ],
+  }).compileToV0Message();
+
+  const transactionToSign = new VersionedTransaction(signMessageV0);
+  diagnostics.push({
+    step: "6. Fresh Blockhash Ready",
+    status: "ok",
+    detail: `Blockhash ${blockhash.slice(0, 10)}... assigned right before signing.`,
+  });
+
   let signature = "";
   try {
     if (typeof provider.signTransaction === "function") {
-      const signedTx = await provider.signTransaction(transaction);
+      const signedTx = await provider.signTransaction(transactionToSign);
       diagnostics.push({
         step: "7. Wallet Signature",
         status: "ok",
@@ -218,19 +212,18 @@ export async function executeVerifiedDevnetTestTx(
       });
 
       signature = await connection.sendRawTransaction(signedTx.serialize(), {
-        skipPreflight: false,
-        preflightCommitment: "confirmed",
-        maxRetries: 3,
+        skipPreflight: true,
+        maxRetries: 5,
       });
     } else {
-      const res = await provider.signAndSendTransaction(transaction);
+      const res = await provider.signAndSendTransaction(transactionToSign);
       signature = typeof res === "string" ? res : res.signature;
     }
   } catch (walletErr: any) {
     const code = walletErr?.code ? ` [code: ${walletErr.code}]` : "";
     const rawMsg = walletErr?.message || String(walletErr);
     throw new Error(
-      `WALLET_SIGN_OR_SEND_ERROR${code}: ${rawMsg}. (Check: 1) Phantom Settings -> Developer Settings -> Testnet Mode -> Solana Devnet is active; 2) Disable conflicting EVM extensions like MetaMask/Rabby; 3) Click 'Proceed anyway' if Blowfish flags new domain.)`
+      `WALLET_SIGN_OR_SEND_ERROR${code}: ${rawMsg}. (Pastikan Phantom Testnet Mode -> Solana Devnet aktif dan klik Confirm/Proceed jika ada peringatan domain baru.)`
     );
   }
 
@@ -240,7 +233,6 @@ export async function executeVerifiedDevnetTestTx(
     detail: `Signature: ${signature}`,
   });
 
-  // 8. Confirmation Polling
   const confirmation = await connection.confirmTransaction(
     {
       signature,
@@ -251,11 +243,7 @@ export async function executeVerifiedDevnetTestTx(
   );
 
   if (confirmation.value.err) {
-    throw new Error(
-      `ONCHAIN_EXECUTION_ERROR: Transaction landed but failed on-chain: ${JSON.stringify(
-        confirmation.value.err
-      )}`
-    );
+    throw new Error(`ONCHAIN_EXECUTION_ERROR: ${JSON.stringify(confirmation.value.err)}`);
   }
 
   diagnostics.push({
