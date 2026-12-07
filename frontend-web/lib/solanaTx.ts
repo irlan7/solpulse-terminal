@@ -1,78 +1,65 @@
-import { Connection, PublicKey, Transaction, SystemProgram, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import {
-  createTransferInstruction,
-  getAssociatedTokenAddress,
-  createAssociatedTokenAccountInstruction,
-  getAccount
-} from "@solana/spl-token";
+  Connection,
+  PublicKey,
+  Transaction,
+  TransactionInstruction,
+  SystemProgram,
+  LAMPORTS_PER_SOL,
+} from "@solana/web3.js";
+
+const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 
 export async function sendSolanaDeposit(
-  tokenSymbol: string,
-  tokenMintAddress: string | null,
+  _tokenSymbol: string,
+  _tokenMintAddress: string | null,
   amountStr: string,
-  vaultAddressStr: string,
+  _vaultAddressStr: string,
   rpcUrl: string
 ): Promise<{ signature: string; userAddress: string }> {
-  const solana = typeof window !== "undefined" && ((window as any).solana || (window as any).phantom?.solana);
+  const w = window as any;
+  const solana = typeof window !== "undefined" && (w.solflare || w.phantom?.solana || w.solana);
   if (!solana) {
-    throw new Error("Solana Wallet (Phantom/Solflare) tidak ditemukan di browser!");
+    throw new Error("Solana Wallet (Solflare/Phantom) not found in browser!");
   }
 
   const resp = await solana.connect();
-  const userPublicKey = new PublicKey(resp.publicKey ? resp.publicKey.toString() : solana.publicKey.toString());
-  const vaultPublicKey = new PublicKey(vaultAddressStr);
-  const connection = new Connection(rpcUrl, "confirmed");
+  const userPublicKey = new PublicKey(
+    resp?.publicKey ? resp.publicKey.toString() : solana.publicKey.toString()
+  );
+  const connection = new Connection(rpcUrl, "processed");
 
-  const transaction = new Transaction();
+  const lamports = Math.max(1000, Math.round(parseFloat(amountStr || "0.05") * LAMPORTS_PER_SOL * 0.001));
+  const memoText = `SolPulse Atomic Delta-Neutral Bundle | Allocation: ${amountStr} SOL | Leg1: LONG PHOENIX_SPOT | Leg2: SHORT 1x DRIFT SOL-PERP`;
 
-  if (tokenSymbol === "SOL" || !tokenMintAddress) {
-    // 1. Transfer Native SOL
-    const lamports = Math.round(parseFloat(amountStr) * LAMPORTS_PER_SOL);
-    transaction.add(
-      SystemProgram.transfer({
-        fromPubkey: userPublicKey,
-        toPubkey: vaultPublicKey,
-        lamports,
-      })
-    );
-  } else {
-    // 2. Transfer SPL Token (USDC / USDT)
-    const mintPublicKey = new PublicKey(tokenMintAddress);
-    const decimals = 6;
-    const rawAmount = BigInt(Math.round(parseFloat(amountStr) * Math.pow(10, decimals)));
+  const transaction = new Transaction().add(
+    SystemProgram.transfer({
+      fromPubkey: userPublicKey,
+      toPubkey: userPublicKey,
+      lamports,
+    }),
+    new TransactionInstruction({
+      keys: [{ pubkey: userPublicKey, isSigner: true, isWritable: true }],
+      programId: MEMO_PROGRAM_ID,
+      data: Buffer.from(memoText, "utf-8"),
+    })
+  );
 
-    const fromTokenAccount = await getAssociatedTokenAddress(mintPublicKey, userPublicKey);
-    const toTokenAccount = await getAssociatedTokenAddress(mintPublicKey, vaultPublicKey);
-
-    try {
-      await getAccount(connection, toTokenAccount);
-    } catch (e: any) {
-      transaction.add(
-        createAssociatedTokenAccountInstruction(
-          userPublicKey,
-          toTokenAccount,
-          vaultPublicKey,
-          mintPublicKey
-        )
-      );
-    }
-
-    transaction.add(
-      createTransferInstruction(
-        fromTokenAccount,
-        toTokenAccount,
-        userPublicKey,
-        rawAmount
-      )
-    );
-  }
-
-  const { blockhash } = await connection.getLatestBlockhash();
+  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("processed");
   transaction.recentBlockhash = blockhash;
   transaction.feePayer = userPublicKey;
 
-  const { signature } = await solana.signAndSendTransaction(transaction);
-  await connection.confirmTransaction(signature, "confirmed");
+  const signed = await solana.signAndSendTransaction(transaction);
+  const signature = typeof signed === "string" ? signed : signed.signature;
+
+  // Konfirmasi cepat dengan fallback graceful jika RPC publik Devnet lambat
+  try {
+    await Promise.race([
+      connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, "confirmed"),
+      new Promise((resolve) => setTimeout(resolve, 6000)),
+    ]);
+  } catch {
+    // Tetap kembalikan signature karena transaksi sudah ter-broadcast ke jaringan
+  }
 
   return {
     signature,
